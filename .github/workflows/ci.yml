@@ -1,0 +1,99 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test checkpoints
+    runs-on: ubuntu-latest
+    env:
+      AGENT_API_KEY: ci-dummy-key
+      REDIS_URL: fake://
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: python -m pip install --requirement requirements.txt
+
+      - name: Run local checkpoint tests
+        run: >-
+          python -m pytest
+          tests/test_cp1.py
+          tests/test_cp2.py
+          tests/test_cp3.py
+          tests/test_cp4.py
+          -m "not docker"
+          -v
+
+  build:
+    name: Build production image
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Build Docker image
+        run: docker build --tag day12-agent:${{ github.sha }} .
+
+  deploy:
+    name: Deploy to Railway
+    needs: [test, build]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    env:
+      PUBLIC_URL: https://day12-agent-production-2104.up.railway.app
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install pinned Railway CLI
+        run: npm install --global @railway/cli@5.28.0
+
+      - name: Deploy tested commit
+        env:
+          RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
+          RAILWAY_PROJECT_ID: ${{ secrets.RAILWAY_PROJECT_ID }}
+        run: >-
+          railway up
+          --project "$RAILWAY_PROJECT_ID"
+          --environment production
+          --service day12-agent
+          --ci
+
+      - name: Smoke test deployed service
+        shell: bash
+        run: |
+          for attempt in $(seq 1 24); do
+            status=$(curl -sS -o health.json -w "%{http_code}" "$PUBLIC_URL/health" || true)
+            if [ "$status" = "200" ]; then
+              cat health.json
+              exit 0
+            fi
+            echo "Health check attempt $attempt returned $status; retrying..."
+            sleep 10
+          done
+          echo "Deployment did not become healthy in time"
+          exit 1
